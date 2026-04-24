@@ -1,0 +1,202 @@
+"""
+Offline feature store using Parquet files with Delta-like versioning.
+Implements point-in-time correct joins to prevent data leakage during
+training dataset generation.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+logger = logging.getLogger(__name__)
+
+
+class OfflineStore:
+    """
+    Parquet-backed offline feature store with partition-aware writes
+    and point-in-time correct retrieval.
+
+    Directory layout
+    ----------------
+    base_path/
+      {feature_group}/
+        year=YYYY/month=MM/day=DD/
+          part-{uuid}.parquet
+
+    Point-in-time correctness
+    -------------------------
+    Each row has an `event_timestamp` column. When generating training
+    data, for each (entity_id, label_timestamp) pair we look up the
+    latest feature values whose event_timestamp <= label_timestamp.
+    This mirrors production: the model only sees features available
+    at decision time.
+
+    Example
+    -------
+    >>> store = OfflineStore(base_path="data/offline")
+    >>> store.write("user_features", df)
+    >>> train_df = store.point_in_time_join(
+    ...     entity_df=labels_df,          # columns: entity_id, timestamp
+    ...     feature_groups=["user_features", "item_features"],
+    ... )
+    """
+
+    REQUIRED_COLUMNS = {"entity_id", "event_timestamp"}
+
+    def __init__(self, base_path: str | Path):
+        self.base_path = Path(base_path)
+        self.base_path.mkdir(parents=True, exist_ok=True)
+
+    def _group_path(self, feature_group: str) -> Path:
+        return self.base_path / feature_group
+
+    def _partition_path(self, feature_group: str, ts: datetime) -> Path:
+        return (
+            self._group_path(feature_group)
+            / f"year={ts.year}"
+            / f"month={ts.month:02d}"
+            / f"day={ts.day:02d}"
+        )
+
+    def write(
+        self,
+        feature_group: str,
+        df: pd.DataFrame,
+        partition_by_date: bool = True,
+    ) -> None:
+        """Write features to offline store with optional date partitioning."""
+        missing = self.REQUIRED_COLUMNS - set(df.columns)
+        if missing:
+            raise ValueError(f"DataFrame missing required columns: {missing}")
+
+        df = df.copy()
+        df["event_timestamp"] = pd.to_datetime(df["event_timestamp"], utc=True)
+
+        if partition_by_date:
+            for date, group_df in df.groupby(df["event_timestamp"].dt.date):
+                dt = datetime.combine(date, datetime.min.time()).replace(tzinfo=timezone.utc)
+                out_dir = self._partition_path(feature_group, dt)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                out_path = out_dir / f"part-{pd.Timestamp.now().value}.parquet"
+                group_df.to_parquet(out_path, index=False, engine="pyarrow")
+                logger.info("Wrote %d rows to %s", len(group_df), out_path)
+        else:
+            out_dir = self._group_path(feature_group)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_path = out_dir / f"part-{pd.Timestamp.now().value}.parquet"
+            df.to_parquet(out_path, index=False, engine="pyarrow")
+            logger.info("Wrote %d rows to %s", len(df), out_path)
+
+    def read(
+        self,
+        feature_group: str,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        columns: Optional[list[str]] = None,
+    ) -> pd.DataFrame:
+        """Read all features for a group, optionally filtering by date range."""
+        group_path = self._group_path(feature_group)
+        if not group_path.exists():
+            raise FileNotFoundError(f"Feature group '{feature_group}' not found at {group_path}")
+
+        parquet_files = list(group_path.rglob("*.parquet"))
+        if not parquet_files:
+            return pd.DataFrame()
+
+        dfs = []
+        for f in parquet_files:
+            df = pd.read_parquet(f, columns=columns, engine="pyarrow")
+            dfs.append(df)
+
+        result = pd.concat(dfs, ignore_index=True)
+        result["event_timestamp"] = pd.to_datetime(result["event_timestamp"], utc=True)
+
+        if start_date:
+            result = result[result["event_timestamp"] >= pd.Timestamp(start_date, tz="UTC")]
+        if end_date:
+            result = result[result["event_timestamp"] <= pd.Timestamp(end_date, tz="UTC")]
+
+        return result.sort_values("event_timestamp").reset_index(drop=True)
+
+    def point_in_time_join(
+        self,
+        entity_df: pd.DataFrame,
+        feature_groups: list[str],
+        entity_col: str = "entity_id",
+        timestamp_col: str = "timestamp",
+        feature_columns: Optional[dict[str, list[str]]] = None,
+    ) -> pd.DataFrame:
+        """
+        Generate a training dataset with point-in-time correct feature lookups.
+
+        For each row in entity_df (entity + label timestamp), retrieves the
+        most recent feature values where event_timestamp <= label timestamp.
+
+        Parameters
+        ----------
+        entity_df : DataFrame with at minimum `entity_col` and `timestamp_col`
+        feature_groups : list of feature groups to join
+        entity_col : column name for entity identifier
+        timestamp_col : column name for the label/decision timestamp
+        feature_columns : optional dict of {group: [col1, col2]} to project
+
+        Returns
+        -------
+        DataFrame with entity_df columns + all feature columns joined
+        """
+        entity_df = entity_df.copy()
+        entity_df[timestamp_col] = pd.to_datetime(entity_df[timestamp_col], utc=True)
+
+        result = entity_df.copy()
+
+        for group in feature_groups:
+            logger.info("Point-in-time joining feature group: %s", group)
+            cols = feature_columns.get(group) if feature_columns else None
+
+            try:
+                features_df = self.read(group, columns=cols)
+            except FileNotFoundError:
+                logger.warning("Feature group %s not found, skipping", group)
+                continue
+
+            features_df = features_df.rename(columns={"event_timestamp": "_feat_ts"})
+
+            # For each entity+label_ts, get latest feature row where feat_ts <= label_ts
+            merged = result.merge(
+                features_df,
+                left_on=entity_col,
+                right_on="entity_id",
+                how="left",
+            )
+            merged = merged[merged["_feat_ts"] <= merged[timestamp_col]]
+            merged = merged.sort_values("_feat_ts")
+            merged = merged.groupby([entity_col, timestamp_col], sort=False).last().reset_index()
+            merged = merged.drop(columns=["_feat_ts", "entity_id"], errors="ignore")
+
+            result = merged
+
+        return result
+
+    def list_feature_groups(self) -> list[str]:
+        return [d.name for d in self.base_path.iterdir() if d.is_dir()]
+
+    def get_stats(self, feature_group: str) -> dict:
+        df = self.read(feature_group)
+        if df.empty:
+            return {}
+        return {
+            "row_count": len(df),
+            "min_timestamp": str(df["event_timestamp"].min()),
+            "max_timestamp": str(df["event_timestamp"].max()),
+            "entity_count": df["entity_id"].nunique(),
+            "columns": list(df.columns),
+            "null_rates": df.isnull().mean().to_dict(),
+        }

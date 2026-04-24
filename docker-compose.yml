@@ -1,0 +1,239 @@
+"""
+Online feature store backed by Redis with TTL support,
+vector serialization, and point-in-time retrieval semantics.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+import redis
+from redis.exceptions import RedisError
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class FeatureRecord:
+    entity_id: str
+    feature_group: str
+    features: dict[str, Any]
+    event_timestamp: float
+    created_at: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict:
+        return {
+            "entity_id": self.entity_id,
+            "feature_group": self.feature_group,
+            "features": self.features,
+            "event_timestamp": self.event_timestamp,
+            "created_at": self.created_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "FeatureRecord":
+        return cls(
+            entity_id=data["entity_id"],
+            feature_group=data["feature_group"],
+            features=data["features"],
+            event_timestamp=data["event_timestamp"],
+            created_at=data.get("created_at", time.time()),
+        )
+
+
+class FeatureSerializer:
+    """Handles numpy/python type serialization for Redis storage."""
+
+    @staticmethod
+    def serialize(obj: Any) -> Any:
+        if isinstance(obj, np.ndarray):
+            return {"__ndarray__": True, "data": obj.tolist(), "dtype": str(obj.dtype)}
+        if isinstance(obj, np.integer):
+            return int(obj)
+        if isinstance(obj, np.floating):
+            return float(obj)
+        if isinstance(obj, dict):
+            return {k: FeatureSerializer.serialize(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [FeatureSerializer.serialize(v) for v in obj]
+        return obj
+
+    @staticmethod
+    def deserialize(obj: Any) -> Any:
+        if isinstance(obj, dict):
+            if obj.get("__ndarray__"):
+                return np.array(obj["data"], dtype=obj["dtype"])
+            return {k: FeatureSerializer.deserialize(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [FeatureSerializer.deserialize(v) for v in obj]
+        return obj
+
+
+class OnlineStore:
+    """
+    Redis-backed online feature store.
+
+    Keys are namespaced as: feature_store:{feature_group}:{entity_id}
+    TTL is enforced per feature group to avoid stale features in serving.
+
+    Example
+    -------
+    >>> store = OnlineStore.from_config("configs/store.yaml")
+    >>> store.write("user_features", "user_123", {"age": 28, "ltv": 142.5})
+    >>> record = store.read("user_features", "user_123")
+    """
+
+    KEY_PREFIX = "feature_store"
+
+    def __init__(
+        self,
+        host: str = "localhost",
+        port: int = 6379,
+        db: int = 0,
+        password: str | None = None,
+        default_ttl: int = 86400,  # 24h
+        max_connections: int = 20,
+    ):
+        pool = redis.ConnectionPool(
+            host=host,
+            port=port,
+            db=db,
+            password=password,
+            max_connections=max_connections,
+            decode_responses=True,
+        )
+        self._client = redis.Redis(connection_pool=pool)
+        self._default_ttl = default_ttl
+        self._serializer = FeatureSerializer()
+
+    @classmethod
+    def from_config(cls, config: dict) -> "OnlineStore":
+        redis_cfg = config.get("online_store", {})
+        return cls(
+            host=redis_cfg.get("host", "localhost"),
+            port=redis_cfg.get("port", 6379),
+            db=redis_cfg.get("db", 0),
+            password=redis_cfg.get("password"),
+            default_ttl=redis_cfg.get("ttl_seconds", 86400),
+        )
+
+    def _make_key(self, feature_group: str, entity_id: str) -> str:
+        return f"{self.KEY_PREFIX}:{feature_group}:{entity_id}"
+
+    def write(
+        self,
+        feature_group: str,
+        entity_id: str,
+        features: dict[str, Any],
+        event_timestamp: float | None = None,
+        ttl: int | None = None,
+    ) -> None:
+        record = FeatureRecord(
+            entity_id=entity_id,
+            feature_group=feature_group,
+            features=self._serializer.serialize(features),
+            event_timestamp=event_timestamp or time.time(),
+        )
+        key = self._make_key(feature_group, entity_id)
+        try:
+            self._client.setex(
+                key,
+                ttl or self._default_ttl,
+                json.dumps(record.to_dict()),
+            )
+        except RedisError as exc:
+            logger.error("Failed to write features for %s/%s: %s", feature_group, entity_id, exc)
+            raise
+
+    def write_batch(
+        self,
+        feature_group: str,
+        records: list[dict],
+        ttl: int | None = None,
+    ) -> int:
+        """Batch write using Redis pipeline for throughput."""
+        written = 0
+        pipe = self._client.pipeline(transaction=False)
+        effective_ttl = ttl or self._default_ttl
+
+        for rec in records:
+            entity_id = rec["entity_id"]
+            features = {k: v for k, v in rec.items() if k != "entity_id"}
+            record = FeatureRecord(
+                entity_id=entity_id,
+                feature_group=feature_group,
+                features=self._serializer.serialize(features),
+                event_timestamp=rec.get("event_timestamp", time.time()),
+            )
+            key = self._make_key(feature_group, entity_id)
+            pipe.setex(key, effective_ttl, json.dumps(record.to_dict()))
+            written += 1
+
+        try:
+            pipe.execute()
+        except RedisError as exc:
+            logger.error("Batch write failed for %s: %s", feature_group, exc)
+            raise
+
+        return written
+
+    def read(
+        self,
+        feature_group: str,
+        entity_id: str,
+    ) -> FeatureRecord | None:
+        key = self._make_key(feature_group, entity_id)
+        try:
+            raw = self._client.get(key)
+        except RedisError as exc:
+            logger.error("Read failed for %s/%s: %s", feature_group, entity_id, exc)
+            raise
+
+        if raw is None:
+            return None
+
+        data = json.loads(raw)
+        data["features"] = self._serializer.deserialize(data["features"])
+        return FeatureRecord.from_dict(data)
+
+    def read_batch(
+        self,
+        feature_group: str,
+        entity_ids: list[str],
+    ) -> dict[str, FeatureRecord | None]:
+        keys = [self._make_key(feature_group, eid) for eid in entity_ids]
+        try:
+            values = self._client.mget(keys)
+        except RedisError as exc:
+            logger.error("Batch read failed for %s: %s", feature_group, exc)
+            raise
+
+        result: dict[str, FeatureRecord | None] = {}
+        for entity_id, raw in zip(entity_ids, values):
+            if raw is None:
+                result[entity_id] = None
+                continue
+            data = json.loads(raw)
+            data["features"] = self._serializer.deserialize(data["features"])
+            result[entity_id] = FeatureRecord.from_dict(data)
+
+        return result
+
+    def delete(self, feature_group: str, entity_id: str) -> bool:
+        key = self._make_key(feature_group, entity_id)
+        return bool(self._client.delete(key))
+
+    def ttl(self, feature_group: str, entity_id: str) -> int:
+        key = self._make_key(feature_group, entity_id)
+        return self._client.ttl(key)
+
+    def health_check(self) -> bool:
+        try:
+            return self._client.ping()
+        except RedisError:
+            return False
